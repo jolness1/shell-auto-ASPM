@@ -266,7 +266,7 @@ list_supported_devices() {
         log_error "Failed to list PCI devices with lspci"
         return 1
     fi
-    echo "$lspci_output" | awk '
+    printf "%s\n" "$lspci_output" | awk '
     BEGIN { 
         device = ""
         device_block = ""
@@ -297,27 +297,29 @@ list_supported_devices() {
         }
     }
     
-    function process_device(dev_addr, block_text) {
-        # Skip if no ASPM or ASPM not supported - matches Python logic
-        if (block_text !~ /ASPM/ || block_text ~ /ASPM not supported/) {
-            return
-        }
-        
-        # Find ASPM support - matches Python regex r"ASPM (L[L0-1s ]*),?"
-        if (match(block_text, /ASPM (L[L0-9s ]*)/)) {
-            aspm_text = substr(block_text, RSTART+5, RLENGTH-5)
-            # Remove trailing comma if present
-            gsub(/,$/, "", aspm_text)
-            # extract first line (header) for a short device description
-            first_nl = index(block_text, "\n")
-            if (first_nl > 0) {
-                header = substr(block_text, 1, first_nl-1)
-            } else {
-                header = block_text
+    function process_device(dev_addr, block_text, lines, count, i, line, header, aspm_text) {
+        count = split(block_text, lines, "\n")
+        header = lines[1]
+        sub(/^[^ ]+ +/, "", header)
+
+        for (i = 1; i <= count; i++) {
+            line = lines[i]
+            # LnkCap reports hardware support. LnkCtl reports current state, and
+            # L1 PM Substates use separate controls that this script does not edit.
+            if (line !~ /^[[:space:]]*LnkCap:/) {
+                continue
             }
-            # remove the leading device address and whitespace from header
-            sub(/^[^ ]+ +/, "", header)
-            print dev_addr "|" aspm_text "|" header
+
+            if (line ~ /ASPM not supported/) {
+                return
+            }
+
+            if (match(line, /ASPM [^,]*/)) {
+                aspm_text = substr(line, RSTART+5, RLENGTH-5)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", aspm_text)
+                print dev_addr "|" aspm_text "|" header
+            }
+            return
         }
     }'
 }
