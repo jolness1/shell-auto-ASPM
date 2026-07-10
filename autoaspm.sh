@@ -15,12 +15,14 @@ else
 fi
 
 # logging
-log_info() { echo -e "${GREEN}[INFO]${NC} $*"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+log_info() { printf "%b[INFO]%b %s\n" "$GREEN" "$NC" "$*"; }
+log_warn() { printf "%b[WARN]%b %s\n" "$YELLOW" "$NC" "$*" >&2; }
+log_error() { printf "%b[ERROR]%b %s\n" "$RED" "$NC" "$*" >&2; }
 
 # prerequisites check
 check_prereqs() {
+    local dry_run="${1:-false}"
+
     if [[ "$(uname -s)" != "Linux" ]]; then
         log_error "This script only runs on Linux-based systems"
         exit 1
@@ -36,7 +38,7 @@ check_prereqs() {
         exit 1
     fi
     
-    if ! command -v setpci &>/dev/null; then
+    if [[ "$dry_run" != "true" ]] && ! command -v setpci &>/dev/null; then
         log_error "setpci not detected. Please install pciutils"
         exit 1
     fi
@@ -47,7 +49,10 @@ read_all_bytes() {
     local device="$1"
     local all_bytes line hex_part
     local lspci_output
-    lspci_output=$(lspci -s "$device" -xxx 2>/dev/null | sed '1d')
+    if ! lspci_output=$(lspci -D -s "$device" -xxx 2>/dev/null | sed '1d'); then
+        log_error "Failed to read PCI config space for device $device"
+        return 1
+    fi
 
     all_bytes=""
     while IFS= read -r line; do
@@ -72,36 +77,76 @@ hex_to_dec() {
     echo $(( 16#$1 ))
 }
 
+get_config_byte() {
+    local hex_bytes="$1"
+    local pos="$2"
+    local offset
+    local byte_hex
+
+    if [[ ! "$pos" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+
+    offset=$((pos * 2))
+
+    if (( pos < 0 || offset + 2 > ${#hex_bytes} )); then
+        return 1
+    fi
+
+    byte_hex="${hex_bytes:$offset:2}"
+    if [[ ! "$byte_hex" =~ ^[[:xdigit:]]{2}$ ]]; then
+        return 1
+    fi
+
+    hex_to_dec "$byte_hex"
+}
+
 # Walk the PCI capabilities linked list to find the PCIe capability (ID 0x10).
 # Returns the offset of the ASPM control register (cap_start + 0x10).
 find_byte_to_patch() {
     local hex_bytes="$1"
     local pos="$2"
     local max_caps=48  # PCI spec allows at most 48 capabilities
-    local byte_hex byte_dec i
+    local cap_id next_pos i
+
+    pos=$(get_config_byte "$hex_bytes" "$pos") || {
+        log_error "Invalid PCI capability pointer"
+        return 1
+    }
 
     for (( i = 0; i < max_caps; i++ )); do
-        # Read the pointer/next-pointer at pos
-        byte_hex="${hex_bytes:$((pos * 2)):2}"
-        byte_dec=$(hex_to_dec "$byte_hex")
-        pos="$byte_dec"
-
         # A next-pointer of 0 means end of list
         if [[ $pos -eq 0 ]]; then
             return 1
         fi
 
-        # Read the capability ID at this position
-        byte_hex="${hex_bytes:$((pos * 2)):2}"
-        byte_dec=$(hex_to_dec "$byte_hex")
+        if (( pos < 64 || pos > 255 || pos + 16 > 255 )); then
+            log_error "Invalid PCI capability offset 0x$(printf "%02x" "$pos")"
+            return 1
+        fi
 
-        if [[ $byte_dec -eq 16 ]]; then  # 0x10 = PCI Express
+        # Read the capability ID at this position
+        cap_id=$(get_config_byte "$hex_bytes" "$pos") || {
+            log_error "Could not read capability ID at 0x$(printf "%02x" "$pos")"
+            return 1
+        }
+
+        if [[ $cap_id -eq 16 ]]; then  # 0x10 = PCI Express
             echo $((pos + 16))
             return 0
         fi
 
-        # Advance to the next-pointer field (cap_start + 1)
-        pos=$((pos + 1))
+        next_pos=$(get_config_byte "$hex_bytes" $((pos + 1))) || {
+            log_error "Could not read next capability pointer at 0x$(printf "%02x" $((pos + 1)))"
+            return 1
+        }
+
+        if [[ $next_pos -eq $pos ]]; then
+            log_error "PCI capability list loop detected at 0x$(printf "%02x" "$pos")"
+            return 1
+        fi
+
+        pos="$next_pos"
     done
 
     log_error "PCIe capability not found after $max_caps iterations"
@@ -116,7 +161,7 @@ patch_byte() {
     
     local hex_pos hex_val
     hex_pos=$(printf "%x" "$position")
-    hex_val=$(printf "%x" "$value")
+    hex_val=$(printf "%02x" "$value")
     
     if ! setpci -s "$device" "${hex_pos}.B=${hex_val}" 2>/dev/null; then
         log_error "setpci failed for device $device at offset 0x${hex_pos}"
@@ -130,7 +175,12 @@ patch_device() {
     local aspm_value="$2"
     local dry_run="${3:-false}"
     
-    local hex_bytes patch_pos byte_hex byte_dec current_aspm
+    local hex_bytes patch_pos byte_dec current_aspm
+
+    if (( aspm_value < ASPM_DISABLED || aspm_value > ASPM_L0S_L1 )); then
+        log_error "$addr: Invalid ASPM value $aspm_value"
+        return 1
+    fi
     
     hex_bytes=$(read_all_bytes "$addr") || {
         log_error "Failed to read bytes from device $addr"
@@ -143,12 +193,14 @@ patch_device() {
     }
     
     # get current byte value
-    byte_hex="${hex_bytes:$((patch_pos * 2)):2}"
-    byte_dec=$(hex_to_dec "$byte_hex")
+    byte_dec=$(get_config_byte "$hex_bytes" "$patch_pos") || {
+        log_error "Failed to read ASPM control byte for device $addr"
+        return 1
+    }
     current_aspm=$((byte_dec & 3))
     
     if [[ $current_aspm -ne $aspm_value ]]; then
-        local patched_byte=$(( ((byte_dec >> 2) << 2) | aspm_value ))
+        local patched_byte=$(( (byte_dec & 0xfc) | aspm_value ))
         
         if [[ "$dry_run" == "true" ]]; then
             log_info "[DRY RUN] Would enable ASPM $(get_aspm_name "$aspm_value") for: $addr (current=$(get_aspm_name "$current_aspm"))"
@@ -156,13 +208,15 @@ patch_device() {
             patch_byte "$addr" "$patch_pos" "$patched_byte" || return 1
             # Verify the write actually persisted; setpci can return 0 even when the
             # kernel/driver silently rejects the write (e.g. NVIDIA owns the register).
-            local verify_bytes verify_hex verify_byte verify_aspm
+            local verify_bytes verify_byte verify_aspm
             verify_bytes=$(read_all_bytes "$addr") || {
                 log_warn "$addr: Write sent but could not verify (re-read failed)"
                 return 0
             }
-            verify_hex="${verify_bytes:$((patch_pos * 2)):2}"
-            verify_byte=$(hex_to_dec "$verify_hex")
+            verify_byte=$(get_config_byte "$verify_bytes" "$patch_pos") || {
+                log_warn "$addr: Write sent but could not verify (ASPM control byte unreadable)"
+                return 0
+            }
             verify_aspm=$(( verify_byte & 3 ))
             if [[ $verify_aspm -ne $aspm_value ]]; then
                 log_warn "$addr: Write rejected by kernel/driver — ASPM remains $(get_aspm_name "$verify_aspm") (the device driver may be managing ASPM for this device)"
@@ -193,16 +247,13 @@ get_aspm_name() {
 # parse ASPM mode from string to numeric
 parse_aspm_mode() {
     local mode="$1"
-    mode="${mode// /}"
+    mode="${mode//[[:space:]]/}"
     
     case "$mode" in
         "L0s") echo $ASPM_L0S ;;
         "L1") echo $ASPM_L1 ;;
-        "L0sL1") echo $ASPM_L0S_L1 ;;
-        *) 
-            log_warn "Unknown ASPM mode: '$mode', defaulting to DISABLED"
-            echo $ASPM_DISABLED 
-            ;;
+        "L0sL1"|"L1L0s") echo $ASPM_L0S_L1 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -211,15 +262,18 @@ list_supported_devices() {
     local lspci_output
     
     # full lspci output
-    lspci_output=$(lspci -vv 2>/dev/null)
-    echo "$lspci_output" | awk '
+    if ! lspci_output=$(lspci -D -vv 2>/dev/null); then
+        log_error "Failed to list PCI devices with lspci"
+        return 1
+    fi
+    printf "%s\n" "$lspci_output" | awk '
     BEGIN { 
         device = ""
         device_block = ""
     }
     
     # Match device address line
-    /^[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]/ { 
+    /^([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]/ {
         # Process previous device block if we have one
         if (device != "" && device_block != "") {
             process_device(device, device_block)
@@ -243,27 +297,29 @@ list_supported_devices() {
         }
     }
     
-    function process_device(dev_addr, block_text) {
-        # Skip if no ASPM or ASPM not supported - matches Python logic
-        if (block_text !~ /ASPM/ || block_text ~ /ASPM not supported/) {
-            return
-        }
-        
-        # Find ASPM support - matches Python regex r"ASPM (L[L0-1s ]*),?"
-        if (match(block_text, /ASPM (L[L0-9s ]*)/)) {
-            aspm_text = substr(block_text, RSTART+5, RLENGTH-5)
-            # Remove trailing comma if present
-            gsub(/,$/, "", aspm_text)
-            # extract first line (header) for a short device description
-            first_nl = index(block_text, "\n")
-            if (first_nl > 0) {
-                header = substr(block_text, 1, first_nl-1)
-            } else {
-                header = block_text
+    function process_device(dev_addr, block_text, lines, count, i, line, header, aspm_text) {
+        count = split(block_text, lines, "\n")
+        header = lines[1]
+        sub(/^[^ ]+ +/, "", header)
+
+        for (i = 1; i <= count; i++) {
+            line = lines[i]
+            # LnkCap reports hardware support. LnkCtl reports current state, and
+            # L1 PM Substates use separate controls that this script does not edit.
+            if (line !~ /^[[:space:]]*LnkCap:/) {
+                continue
             }
-            # remove the leading device address and whitespace from header
-            sub(/^[^ ]+ +/, "", header)
-            print dev_addr "|" aspm_text "|" header
+
+            if (line ~ /ASPM not supported/) {
+                return
+            }
+
+            if (match(line, /ASPM [^,]*/)) {
+                aspm_text = substr(line, RSTART+5, RLENGTH-5)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", aspm_text)
+                print dev_addr "|" aspm_text "|" header
+            }
+            return
         }
     }'
 }
@@ -286,6 +342,9 @@ EOF
 
 main() {
     local dry_run=false
+    local failures=0
+    local devices_output
+    local devices=()
     
     # parse args
     while [[ $# -gt 0 ]]; do
@@ -296,10 +355,15 @@ main() {
         esac
     done
     
-    check_prereqs
+    check_prereqs "$dry_run"
     
     # get supported devices
-    mapfile -t devices < <(list_supported_devices)
+    devices_output=$(list_supported_devices) || exit 1
+    if [[ -n "$devices_output" ]]; then
+        mapfile -t devices <<< "$devices_output"
+    else
+        devices=()
+    fi
     
     if [[ ${#devices[@]} -eq 0 ]]; then
         log_warn "No ASPM-capable devices found"
@@ -322,11 +386,22 @@ main() {
         fi
         
         local aspm_numeric
-        aspm_numeric=$(parse_aspm_mode "$aspm_mode_text")
+        if ! aspm_numeric=$(parse_aspm_mode "$aspm_mode_text"); then
+            log_warn "Skipping $device_addr: unknown ASPM support mode '$aspm_mode_text'"
+            continue
+        fi
         
         log_info "Processing $device_addr ($aspm_mode_text) - ${device_desc:-Unknown device}"
-        patch_device "$device_addr" "$aspm_numeric" "$dry_run"
+        if ! patch_device "$device_addr" "$aspm_numeric" "$dry_run"; then
+            log_warn "$device_addr: Skipping after error"
+            ((failures += 1))
+        fi
     done
+
+    if (( failures > 0 )); then
+        log_warn "ASPM configuration completed with $failures device error(s)"
+        exit 1
+    fi
     
     if [[ "$dry_run" == "false" ]]; then
         log_info "ASPM configuration completed successfully"
@@ -334,4 +409,6 @@ main() {
 }
 
 # only run main if script is executed directly
-[[ "${BASH_SOURCE[0]}" == "${0}" ]] && main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
