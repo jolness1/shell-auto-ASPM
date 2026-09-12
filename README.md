@@ -26,6 +26,10 @@ sudo ./autoaspm.sh --dry-run
 
 # 3. Apply ASPM settings
 sudo ./autoaspm.sh
+
+# Optional: cap specific devices to L1 only, or skip them entirely
+sudo ./autoaspm.sh --l1-only 0000:00:1b.0
+sudo ./autoaspm.sh --exclude 0000:00:1b.0,0000:00:1c.0
 ```
 
 ## Frequently Asked Questions
@@ -49,6 +53,9 @@ Example steps to install the unit:
 sudo cp autoaspm.sh /usr/local/bin/autoaspm.sh
 sudo chmod +x /usr/local/bin/autoaspm.sh
 
+# Optional: Copy configuration file sample to /etc/autoaspm.conf to configure flags like --l1-only or --exclude
+sudo cp autoaspm.conf.sample /etc/autoaspm.conf
+
 # Copy sample systemd unit to directory 
 sudo cp autoaspm.service.sample /etc/systemd/system/auto-aspm.service
 
@@ -65,6 +72,29 @@ sudo systemctl start auto-aspm.service
 
 # Or add to cron
 echo "@reboot root /path/to/your/autoaspm.sh" | sudo tee -a /etc/crontab
+```
+
+### **Q: Some of my devices are unstable with ASPM enabled — can I skip or restrict them?**
+**A: Yes, use `--l1-only` and `--exclude` to override behavior per PCI address.**
+
+- `--l1-only ADDR[,ADDR...]`: caps the target ASPM mode to L1 only for the listed devices, even if the hardware advertises L0sL1 support. Useful for devices where enabling L0s causes instability (e.g. recoverable PCIe errors flooding the kernel log), while L1 still works fine. If a listed device only supports L0s (no L1), it is left untouched and a warning is logged.
+- `--exclude ADDR[,ADDR...]`: skips the listed devices entirely — they are never read or patched.
+
+Both flags accept a comma-separated list of PCI addresses (in `lspci -D` format, e.g. `0000:00:1b.0`) and can be combined:
+
+```bash
+sudo ./autoaspm.sh --l1-only 0000:00:1b.0,0000:02:00.0 --exclude 0000:00:1c.0
+```
+
+If a device is listed in both, `--exclude` takes precedence and a warning is printed.
+
+When deployed as a systemd service, set these options in `/etc/autoaspm.conf` (see `autoaspm.conf.sample`):
+
+```ini
+L1_ONLY="0000:00:1b.0,0000:02:00.0"
+EXCLUDE="0000:00:1c.0"
+# Or alternatively:
+# OPTIONS="--l1-only 0000:00:1b.0,0000:02:00.0 --exclude 0000:00:1c.0"
 ```
 
 ### **Q: How much power savings should I expect?**

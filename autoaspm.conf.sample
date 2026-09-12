@@ -1,0 +1,16 @@
+# Configuration file for autoaspm
+# Default location: /etc/autoaspm.conf
+
+# Comma-separated list of PCI addresses (e.g. 0000:00:1b.0,0000:02:00.0)
+# to force to L1 ASPM mode (never L0s)
+# L1_ONLY=""
+
+# Comma-separated list of PCI addresses (e.g. 0000:00:1c.0)
+# to skip entirely
+# EXCLUDE=""
+
+# Set to "true" to perform a dry-run without making changes
+# DRY_RUN="false"
+
+# Additional CLI options to pass to autoaspm.sh
+# OPTIONS="--l1-only 0000:00:1b.0 --exclude 0000:00:1c.0"
