@@ -4,7 +4,8 @@ After=multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/autoaspm.sh
+EnvironmentFile=-/etc/autoaspm.conf
+ExecStart=/usr/local/bin/autoaspm.sh $OPTIONS
 User=root
 RemainAfterExit=yes
 

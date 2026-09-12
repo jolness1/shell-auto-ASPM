@@ -276,7 +276,9 @@ parse_addr_csv() {
             log_error "Invalid PCI address '$addr' (expected format DDDD:BB:DD.F, e.g. 0000:00:1b.0)"
             exit 1
         fi
-        out_array+=("$addr")
+        if ! addr_in_list "$addr" out_array; then
+            out_array+=("$addr")
+        fi
     done
 }
 
@@ -368,30 +370,86 @@ Enable PCIe ASPM on supported devices to reduce power consumption.
 OPTIONS:
   -h, --help                Show this help
   -n, --dry-run             Preview changes without applying
+  -c, --config FILE         Path to config file (default: /etc/autoaspm.conf)
   --l1-only ADDR[,ADDR...]  Only enable L1 (never L0s) for these PCI addresses
   --exclude ADDR[,ADDR...]  Skip these PCI addresses entirely
 
 Examples:
     sudo ./autoaspm.sh --dry-run     # Safe preview
     sudo ./autoaspm.sh               # Apply ASPM settings
+    sudo ./autoaspm.sh -c /etc/autoaspm.conf
     sudo ./autoaspm.sh --l1-only 0000:00:1b.0
     sudo ./autoaspm.sh --exclude 0000:00:1b.0,0000:00:1c.0
 EOF
 }
 
 main() {
+    local config_file="/etc/autoaspm.conf"
+    local config_file_explicit=false
+    local pass_args=("$@")
+    local i
+
+    # Pre-pass to find -c/--config flag if specified
+    for (( i=0; i<${#pass_args[@]}; i++ )); do
+        case "${pass_args[i]}" in
+            -c|--config)
+                if (( i + 1 < ${#pass_args[@]} )); then
+                    config_file="${pass_args[i+1]}"
+                    config_file_explicit=true
+                else
+                    log_error "-c/--config requires a file argument"
+                    exit 1
+                fi
+                ;;
+        esac
+    done
+
+    if [[ "$config_file_explicit" == "true" ]]; then
+        if [[ ! -f "$config_file" ]]; then
+            log_error "Config file '$config_file' not found"
+            exit 1
+        fi
+        source "$config_file"
+    elif [[ -f "$config_file" ]]; then
+        source "$config_file"
+    fi
+
     local dry_run=false
+    if [[ "${DRY_RUN:-}" == "true" || "${DRY_RUN:-}" == "1" ]]; then
+        dry_run=true
+    fi
+
     local failures=0
     local devices_output
     local devices=()
     local l1_only_addrs=()
     local excluded_addrs=()
-    
+
+    if [[ -n "${L1_ONLY:-}" ]]; then
+        parse_addr_csv "$L1_ONLY" l1_only_addrs
+    fi
+
+    if [[ -n "${EXCLUDE:-}" ]]; then
+        parse_addr_csv "$EXCLUDE" excluded_addrs
+    fi
+
+    local args=()
+    if [[ -n "${OPTIONS:-}" ]]; then
+        eval "args+=(${OPTIONS})"
+    fi
+    args+=("$@")
+
+    set -- "${args[@]}"
+
     # parse args
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help) show_help; exit 0 ;;
             -n|--dry-run) dry_run=true; shift ;;
+            -c|--config)
+                [[ $# -ge 2 ]] || { log_error "-c/--config requires an argument"; exit 1; }
+                shift 2
+                ;;
             --l1-only)
                 [[ $# -ge 2 ]] || { log_error "--l1-only requires an argument"; exit 1; }
                 parse_addr_csv "$2" l1_only_addrs

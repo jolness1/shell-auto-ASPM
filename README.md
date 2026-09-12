@@ -53,6 +53,9 @@ Example steps to install the unit:
 sudo cp autoaspm.sh /usr/local/bin/autoaspm.sh
 sudo chmod +x /usr/local/bin/autoaspm.sh
 
+# Optional: Copy configuration file sample to /etc/autoaspm.conf to configure flags like --l1-only or --exclude
+sudo cp autoaspm.conf.sample /etc/autoaspm.conf
+
 # Copy sample systemd unit to directory 
 sudo cp autoaspm.service.sample /etc/systemd/system/auto-aspm.service
 
@@ -84,6 +87,15 @@ sudo ./autoaspm.sh --l1-only 0000:00:1b.0,0000:02:00.0 --exclude 0000:00:1c.0
 ```
 
 If a device is listed in both, `--exclude` takes precedence and a warning is printed.
+
+When deployed as a systemd service, set these options in `/etc/autoaspm.conf` (see `autoaspm.conf.sample`):
+
+```ini
+L1_ONLY="0000:00:1b.0,0000:02:00.0"
+EXCLUDE="0000:00:1c.0"
+# Or alternatively:
+# OPTIONS="--l1-only 0000:00:1b.0,0000:02:00.0 --exclude 0000:00:1c.0"
+```
 
 ### **Q: How much power savings should I expect?**
 **A: Typically 5-15% system power reduction, varies by hardware.**
