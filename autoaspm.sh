@@ -7,6 +7,7 @@ readonly ASPM_DISABLED=0  # 0b00
 readonly ASPM_L0S=1       # 0b01  
 readonly ASPM_L1=2        # 0b10
 readonly ASPM_L0S_L1=3    # 0b11
+readonly PCI_ADDR_REGEX='^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$'
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     readonly RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m' NC='\033[0m'
@@ -257,6 +258,40 @@ parse_aspm_mode() {
     esac
 }
 
+validate_pci_addr() {
+    [[ "$1" =~ $PCI_ADDR_REGEX ]]
+}
+
+# split a comma-separated address list and append validated entries to the named array
+parse_addr_csv() {
+    local csv="$1"
+    local -n out_array="$2"
+    local addr addrs=()
+
+    IFS=',' read -ra addrs <<< "$csv"
+    for addr in "${addrs[@]}"; do
+        addr="${addr//[[:space:]]/}"
+        [[ -z "$addr" ]] && continue
+        if ! validate_pci_addr "$addr"; then
+            log_error "Invalid PCI address '$addr' (expected format DDDD:BB:DD.F, e.g. 0000:00:1b.0)"
+            exit 1
+        fi
+        out_array+=("$addr")
+    done
+}
+
+# check whether addr is present in the named array
+addr_in_list() {
+    local addr="$1"
+    local -n list_ref="$2"
+    local item
+
+    for item in "${list_ref[@]}"; do
+        [[ "$item" == "$addr" ]] && return 0
+    done
+    return 1
+}
+
 # list supported devices
 list_supported_devices() {
     local lspci_output
@@ -331,12 +366,16 @@ Usage: sudo ./autoaspm.sh [OPTIONS]
 Enable PCIe ASPM on supported devices to reduce power consumption.
 
 OPTIONS:
-  -h, --help          Show this help
-  -n, --dry-run       Preview changes without applying
+  -h, --help                Show this help
+  -n, --dry-run             Preview changes without applying
+  --l1-only ADDR[,ADDR...]  Only enable L1 (never L0s) for these PCI addresses
+  --exclude ADDR[,ADDR...]  Skip these PCI addresses entirely
 
 Examples:
     sudo ./autoaspm.sh --dry-run     # Safe preview
     sudo ./autoaspm.sh               # Apply ASPM settings
+    sudo ./autoaspm.sh --l1-only 0000:00:1b.0
+    sudo ./autoaspm.sh --exclude 0000:00:1b.0,0000:00:1c.0
 EOF
 }
 
@@ -345,17 +384,37 @@ main() {
     local failures=0
     local devices_output
     local devices=()
+    local l1_only_addrs=()
+    local excluded_addrs=()
     
     # parse args
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help) show_help; exit 0 ;;
             -n|--dry-run) dry_run=true; shift ;;
+            --l1-only)
+                [[ $# -ge 2 ]] || { log_error "--l1-only requires an argument"; exit 1; }
+                parse_addr_csv "$2" l1_only_addrs
+                shift 2
+                ;;
+            --exclude)
+                [[ $# -ge 2 ]] || { log_error "--exclude requires an argument"; exit 1; }
+                parse_addr_csv "$2" excluded_addrs
+                shift 2
+                ;;
             *) log_error "Unknown option: $1"; show_help; exit 1 ;;
         esac
     done
     
     check_prereqs "$dry_run"
+
+    # exclude takes precedence over l1-only when a device is listed in both
+    local addr
+    for addr in "${l1_only_addrs[@]}"; do
+        if addr_in_list "$addr" excluded_addrs; then
+            log_warn "$addr: listed in both --l1-only and --exclude; exclude takes precedence"
+        fi
+    done
     
     # get supported devices
     devices_output=$(list_supported_devices) || exit 1
@@ -384,11 +443,25 @@ main() {
             log_warn "Skipping malformed device info: '$device_info'"
             continue
         fi
+
+        if addr_in_list "$device_addr" excluded_addrs; then
+            log_info "$device_addr: Skipping (excluded via --exclude)"
+            continue
+        fi
         
         local aspm_numeric
         if ! aspm_numeric=$(parse_aspm_mode "$aspm_mode_text"); then
             log_warn "Skipping $device_addr: unknown ASPM support mode '$aspm_mode_text'"
             continue
+        fi
+
+        if addr_in_list "$device_addr" l1_only_addrs; then
+            if (( aspm_numeric & ASPM_L1 )); then
+                aspm_numeric=$ASPM_L1
+            else
+                log_warn "$device_addr: --l1-only requested but device does not support L1; skipping"
+                continue
+            fi
         fi
         
         log_info "Processing $device_addr ($aspm_mode_text) - ${device_desc:-Unknown device}"
