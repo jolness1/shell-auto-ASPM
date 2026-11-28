@@ -28,6 +28,39 @@ sudo ./autoaspm.sh --dry-run
 sudo ./autoaspm.sh
 ```
 
+## Nix
+
+Run the script once with Nix:
+
+```bash
+sudo nix run .
+```
+
+For a permanently enabled systemd service on NixOS, add this flake as an input:
+
+```nix
+{
+  inputs.autoaspm = {
+    url = "git+https://github.com/ljan/shell-auto-ASPM";
+  };
+
+  # ...
+}
+```
+
+Import the module in your NixOS configuration and enable the service:
+
+```nix
+{ inputs, pkgs, lib, ... }:
+{
+  imports = [
+    inputs.autoaspm.nixosModules.default
+  ];
+
+  services.autoaspm.enable = true;
+}
+```
+
 ## Frequently Asked Questions
 
 ### **Q: Why not just use [AutoASPM](https://github.com/notthebee/AutoASPM) from Wolfgang?**
